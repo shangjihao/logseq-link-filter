@@ -1,9 +1,11 @@
 # Logseq Link Filter
 
-A Logseq plugin that adds filter buttons to the **Linked References** section, allowing you to quickly toggle between:
+A Logseq plugin that organizes and filters the **Linked References** section without altering any original block styles:
 
-- **All** — Show all linked references (default)
-- **Journals** — Show only references from journal pages
-- **Pages** — Show only references from non-journal pages
+- **Filter Bar**: Quickly toggle between **All**, **Journals**, and **Pages**
+- **Pages & Journals Sections**: Lists **Pages** first (`Pages · N`) and **Journals** below (`Journals · N`), newest first
+- **Month & Year Grouping for Journals**:
+  - Recent 12 months (inclusive of the current month) are expanded and grouped by month (e.g. `December 2026 · 1`)
+  - Older journals are collapsed by year (e.g. `▸ 2025 · 4`) — click a year header to expand it with month subheaders
 
 <img width="328" height="77" alt="image" src="https://github.com/user-attachments/assets/9776cff1-93ec-4169-bc1b-2df6dfbd323a" />

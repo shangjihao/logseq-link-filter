@@ -17,9 +17,10 @@ export interface PageMeta {
 export interface RefItemInput {
   id: number;
   meta: PageMeta;
+  isPureTag?: boolean;
 }
 
-export type HeaderKind = "section" | "month" | "year";
+export type HeaderKind = "section" | "month" | "year" | "tagged";
 
 export interface SectionHeaderSpec {
   kind: HeaderKind;
@@ -40,6 +41,7 @@ export interface PlannedRefItem {
 export interface LayoutOptions {
   mode: FilterMode;
   expandedYears: ReadonlySet<number>;
+  taggedExpanded?: boolean;
   now?: Date;
   recentMonths?: number;
 }
@@ -104,6 +106,10 @@ export function formatSectionJournals(count: number): string {
   return `Journals · ${count}`;
 }
 
+export function formatSectionTagged(count: number): string {
+  return `Tagged Pages · ${count}`;
+}
+
 export function formatMonthHead(
   year: number,
   month: number,
@@ -122,11 +128,17 @@ export function formatYearHead(year: number, count: number): string {
 
 interface VisibleEntry {
   input: RefItemInput;
-  kind: "page" | "journal";
+  kind: "page" | "journal" | "tagged";
   date: JournalDate | null;
   recent: boolean;
   bucket: string | null;
 }
+
+const KIND_ORDER: Record<VisibleEntry["kind"], number> = {
+  page: 0,
+  journal: 1,
+  tagged: 2,
+};
 
 export function planReferenceLayout(
   inputs: readonly RefItemInput[],
@@ -135,6 +147,7 @@ export function planReferenceLayout(
   const {
     mode,
     expandedYears,
+    taggedExpanded = false,
     now = new Date(),
     recentMonths = DEFAULT_RECENT_MONTHS,
   } = options;
@@ -144,6 +157,7 @@ export function planReferenceLayout(
 
   for (const input of inputs) {
     const isJournal = input.meta.isJournal;
+    const isPureTag = input.isPureTag === true;
     const allowed =
       mode === "all" ||
       (mode === "journal-only" ? isJournal : !isJournal);
@@ -160,7 +174,15 @@ export function planReferenceLayout(
       continue;
     }
 
-    if (!isJournal) {
+    if (isPureTag) {
+      visible.push({
+        input,
+        kind: "tagged",
+        date: null,
+        recent: false,
+        bucket: null,
+      });
+    } else if (!isJournal) {
       visible.push({
         input,
         kind: "page",
@@ -191,10 +213,12 @@ export function planReferenceLayout(
     }
   }
 
-  // Sort: Pages first (preserving native order), Journals after (newest first).
+  // Sort: Pages first (native order), Journals next (newest first), Tagged Pages last (native order).
   visible.sort((a, b) => {
-    if (a.kind !== b.kind) return a.kind === "page" ? -1 : 1;
-    if (a.kind === "page") return a.input.id - b.input.id;
+    if (a.kind !== b.kind) return KIND_ORDER[a.kind] - KIND_ORDER[b.kind];
+    if (a.kind === "page" || a.kind === "tagged") {
+      return a.input.id - b.input.id;
+    }
     if (a.date && b.date) {
       return b.date.key - a.date.key || a.input.id - b.input.id;
     }
@@ -204,11 +228,14 @@ export function planReferenceLayout(
 
   let pageCount = 0;
   let journalCount = 0;
+  let taggedCount = 0;
   const bucketCounts = new Map<string, number>();
 
   for (const entry of visible) {
     if (entry.kind === "page") {
       pageCount += 1;
+    } else if (entry.kind === "tagged") {
+      taggedCount += 1;
     } else {
       journalCount += 1;
       if (entry.bucket) {
@@ -217,14 +244,30 @@ export function planReferenceLayout(
     }
   }
 
-  let prevKind: "page" | "journal" | null = null;
+  let prevKind: VisibleEntry["kind"] | null = null;
   let prevBucket: string | null = null;
 
   for (let i = 0; i < visible.length; i += 1) {
     const entry = visible[i];
     const headers: SectionHeaderSpec[] = [];
 
-    if (entry.kind !== prevKind) {
+    let yearFold = false;
+    let yearHidden = false;
+
+    if (entry.kind === "tagged") {
+      if (entry.kind !== prevKind) {
+        headers.push({
+          kind: "tagged",
+          text: formatSectionTagged(taggedCount),
+          open: taggedExpanded,
+        });
+        if (!taggedExpanded) {
+          yearFold = true;
+        }
+      } else if (!taggedExpanded) {
+        yearHidden = true;
+      }
+    } else if (entry.kind !== prevKind) {
       headers.push({
         kind: "section",
         text:
@@ -233,9 +276,6 @@ export function planReferenceLayout(
             : formatSectionJournals(journalCount),
       });
     }
-
-    let yearFold = false;
-    let yearHidden = false;
 
     if (entry.kind === "journal" && entry.date && entry.bucket) {
       const yearOpen = expandedYears.has(entry.date.year);

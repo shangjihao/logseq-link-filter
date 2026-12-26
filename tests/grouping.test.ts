@@ -267,4 +267,66 @@ describe("planReferenceLayout", () => {
     assert.equal(pagesOnly[1].filterHidden, true);
     assert.equal(pagesOnly[2].filterHidden, true);
   });
+
+  it("places pure-tag pages at the bottom under a collapsed Tagged Pages section and expands on toggle", () => {
+    const now = new Date(2026, 11, 24);
+    const inputs: RefItemInput[] = [
+      { id: 0, meta: { isJournal: false, journalDate: null }, isPureTag: true },
+      journal(1, 20261224),
+      page(2),
+      { id: 3, meta: { isJournal: false, journalDate: null }, isPureTag: true },
+    ];
+
+    const collapsed = planReferenceLayout(inputs, {
+      mode: "all",
+      expandedYears: new Set(),
+      now,
+    });
+
+    // Order: page(2) -> 1, journal(1) -> 2, tagged(0) -> 3 (folded), tagged(3) -> hidden
+    assert.equal(collapsed[2].order, 1);
+    assert.deepEqual(collapsed[2].headers, [{ kind: "section", text: "Pages · 1" }]);
+
+    assert.equal(collapsed[1].order, 2);
+    assert.deepEqual(collapsed[1].headers, [
+      { kind: "section", text: "Journals · 1" },
+      { kind: "month", text: "December 2026 · 1" },
+    ]);
+
+    assert.equal(collapsed[0].order, 3);
+    assert.equal(collapsed[0].yearFold, true);
+    assert.equal(collapsed[0].yearHidden, false);
+    assert.deepEqual(collapsed[0].headers, [
+      { kind: "tagged", text: "Tagged Pages · 2", open: false },
+    ]);
+
+    assert.equal(collapsed[3].order, null);
+    assert.equal(collapsed[3].yearFold, false);
+    assert.equal(collapsed[3].yearHidden, true);
+
+    const expanded = planReferenceLayout(inputs, {
+      mode: "all",
+      expandedYears: new Set(),
+      taggedExpanded: true,
+      now,
+    });
+
+    assert.equal(expanded[0].order, 3);
+    assert.equal(expanded[0].yearFold, false);
+    assert.equal(expanded[0].yearHidden, false);
+    assert.deepEqual(expanded[0].headers, [
+      { kind: "tagged", text: "Tagged Pages · 2", open: true },
+    ]);
+    assert.equal(expanded[3].order, 4);
+    assert.equal(expanded[3].yearHidden, false);
+
+    // In journal-only mode, non-journal pure-tag pages are filtered out
+    const journalsOnly = planReferenceLayout(inputs, {
+      mode: "journal-only",
+      expandedYears: new Set(),
+      now,
+    });
+    assert.equal(journalsOnly[0].filterHidden, true);
+    assert.equal(journalsOnly[3].filterHidden, true);
+  });
 });

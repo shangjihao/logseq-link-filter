@@ -1,19 +1,34 @@
 import "@logseq/libs";
 import { logseq as PL } from "../package.json";
+import {
+  FilterMode,
+  RefBlockLike,
+  RefPageLike,
+  buildPureTagPageSet,
+  getTargetPageNames,
+  shouldShowReference,
+} from "./tag-filter";
 
 const pluginId = PL.id;
 
-type FilterMode = "all" | "journal-only" | "non-journal-only";
-
 let currentMode: FilterMode = "all";
+let hideTagged = true;
 let observer: MutationObserver | null = null;
 const journalCache = new Map<string, boolean>();
+const pureTagCache = new Map<string, { pages: Set<string>; ts: number }>();
+const PURE_TAG_CACHE_TTL_MS = 3000;
 let hideStyleEl: HTMLStyleElement | null = null;
 let delegateAttached = false;
+let markRunId = 0;
+let routeTimer: ReturnType<typeof setTimeout> | null = null;
+let initTimer: ReturnType<typeof setTimeout> | null = null;
 
 const SHOW_CLASS = "link-filter-show";
+const HIDE_CLASS = "link-filter-hide";
 const FILTER_BAR_CLASS = `${pluginId}-filter-bar`;
 const BTN_CLASS = "link-filter-btn";
+const TOGGLE_BTN_CLASS = "link-filter-toggle-btn";
+const DIVIDER_CLASS = "link-filter-divider";
 
 function getDoc(): Document {
   return top?.document ?? parent.document;
@@ -34,11 +49,98 @@ async function isJournalPage(pageName: string): Promise<boolean> {
   }
 }
 
+async function getSectionTargetPageName(
+  refSection: Element
+): Promise<string | null> {
+  const sidebarItem = refSection.closest(".sidebar-item");
+  const container = sidebarItem || refSection.closest(".page");
+
+  if (container) {
+    const dataPage = container.getAttribute("data-page");
+    if (dataPage?.trim()) return dataPage.trim();
+
+    const refSelectors = [
+      ".ls-page-title [data-ref]",
+      "h1.page-title [data-ref]",
+      ".page-title [data-ref]",
+      ".sidebar-item-header [data-ref]",
+      "h1.page-title[data-ref]",
+      ".page-title[data-ref]",
+      "h1.title[data-ref]",
+    ];
+    for (const sel of refSelectors) {
+      const el = container.querySelector(sel);
+      const dataRef = el?.getAttribute("data-ref");
+      if (dataRef?.trim()) return dataRef.trim();
+    }
+
+    const titleEl = container.querySelector(
+      ".ls-page-title .title, .page-title .title, h1.page-title, .page-title, h1.title"
+    );
+    const text = titleEl?.textContent?.trim();
+    if (text) return text;
+  }
+
+  // Never fall back to main pane's current page for a sidebar card
+  if (sidebarItem) {
+    return null;
+  }
+
+  try {
+    const currentPage = await logseq.Editor.getCurrentPage();
+    if (currentPage) {
+      if (
+        typeof currentPage.originalName === "string" &&
+        currentPage.originalName
+      ) {
+        return currentPage.originalName;
+      }
+      if (typeof currentPage.name === "string" && currentPage.name) {
+        return currentPage.name;
+      }
+    }
+  } catch {
+    // ignore and fall through
+  }
+
+  return null;
+}
+
+async function getPureTagPagesForTarget(
+  targetPageName: string
+): Promise<Set<string>> {
+  const key = targetPageName.toLowerCase();
+  const cached = pureTagCache.get(key);
+  if (cached && Date.now() - cached.ts < PURE_TAG_CACHE_TTL_MS) {
+    return cached.pages;
+  }
+
+  try {
+    const [targetPage, linkedRefs] = await Promise.all([
+      logseq.Editor.getPage(targetPageName),
+      logseq.Editor.getPageLinkedReferences(targetPageName),
+    ]);
+
+    const targetNames = getTargetPageNames(
+      targetPage?.originalName || targetPage?.name || targetPageName,
+      targetPage?.properties?.alias
+    );
+    const pages = buildPureTagPageSet(
+      linkedRefs as Array<[RefPageLike, RefBlockLike[]]> | null,
+      targetNames
+    );
+    pureTagCache.set(key, { pages, ts: Date.now() });
+    return pages;
+  } catch {
+    return new Set<string>();
+  }
+}
+
 function getRefGroupPageName(group: Element): string | null {
   const dataRefEl = group.querySelector("[data-ref]");
   if (dataRefEl) {
     const ref = dataRefEl.getAttribute("data-ref");
-    if (ref) return ref;
+    if (ref?.trim()) return ref.trim();
   }
 
   const pageRef = group.querySelector(".page-ref");
@@ -48,26 +150,34 @@ function getRefGroupPageName(group: Element): string | null {
 
   const anchor = group.querySelector("a[data-page-name]");
   if (anchor) {
-    return anchor.getAttribute("data-page-name");
+    const name = anchor.getAttribute("data-page-name");
+    if (name?.trim()) return name.trim();
   }
 
   return null;
 }
 
 /**
- * CSS-level hide: immediately hide all items, only show ones marked with SHOW_CLASS.
- * When mode is "all", remove the style entirely.
+ * CSS-level filtering:
+ * - When mode is "journal-only" or "non-journal-only", hide all items up front and
+ *   only reveal items marked with SHOW_CLASS.
+ * - When mode is "all" and hideTagged is true, only hide items explicitly marked with
+ *   HIDE_CLASS so normal items never flicker while loading or expanding.
+ * - When mode is "all" and hideTagged is false, remove the stylesheet entirely.
  */
-function updateHideStyle(mode: FilterMode): void {
+function updateHideStyle(): void {
   const doc = getDoc();
 
-  if (mode === "all") {
+  if (currentMode === "all" && !hideTagged) {
     if (hideStyleEl?.parentNode) {
       hideStyleEl.parentNode.removeChild(hideStyleEl);
     }
     hideStyleEl = null;
     doc.querySelectorAll(`.${SHOW_CLASS}`).forEach((el) => {
       el.classList.remove(SHOW_CLASS);
+    });
+    doc.querySelectorAll(`.${HIDE_CLASS}`).forEach((el) => {
+      el.classList.remove(HIDE_CLASS);
     });
     return;
   }
@@ -78,24 +188,41 @@ function updateHideStyle(mode: FilterMode): void {
     doc.head.appendChild(hideStyleEl);
   }
 
-  hideStyleEl.textContent = `
-    .references.page-linked .references-blocks-item {
-      display: none !important;
-    }
-    .references.page-linked .references-blocks-item.${SHOW_CLASS} {
-      display: block !important;
-    }
-  `;
+  if (currentMode === "all") {
+    doc.querySelectorAll(`.${SHOW_CLASS}`).forEach((el) => {
+      el.classList.remove(SHOW_CLASS);
+    });
+    hideStyleEl.textContent = `
+      .references.page-linked .references-blocks-item.${HIDE_CLASS} {
+        display: none !important;
+      }
+    `;
+  } else {
+    doc.querySelectorAll(`.${HIDE_CLASS}`).forEach((el) => {
+      el.classList.remove(HIDE_CLASS);
+    });
+    hideStyleEl.textContent = `
+      .references.page-linked .references-blocks-item {
+        display: none !important;
+      }
+      .references.page-linked .references-blocks-item.${SHOW_CLASS} {
+        display: block !important;
+      }
+    `;
+  }
 }
 
 async function markVisibleGroups(): Promise<void> {
+  const runId = ++markRunId;
   const doc = getDoc();
   const refSections = doc.querySelectorAll(".references.page-linked");
   if (refSections.length === 0) return;
 
+  const modeSnapshot = currentMode;
+  const hideTaggedSnapshot = hideTagged;
+
   for (const refSection of refSections) {
     const groups = refSection.querySelectorAll(".references-blocks-item");
-    if (groups.length === 0) continue;
 
     const entries: { el: HTMLElement; pageName: string | null }[] = [];
     for (const group of groups) {
@@ -105,38 +232,93 @@ async function markVisibleGroups(): Promise<void> {
       });
     }
 
-    const journalResults = await Promise.all(
-      entries.map(({ pageName }) =>
-        pageName ? isJournalPage(pageName) : Promise.resolve(false)
-      )
-    );
+    const targetPageName = await getSectionTargetPageName(refSection);
+    if (runId !== markRunId) return;
 
-    entries.forEach(({ el }, i) => {
+    const pureTagPages = targetPageName
+      ? await getPureTagPagesForTarget(targetPageName)
+      : new Set<string>();
+    if (runId !== markRunId) return;
+
+    const journalResults =
+      modeSnapshot !== "all"
+        ? await Promise.all(
+            entries.map(({ pageName }) =>
+              pageName ? isJournalPage(pageName) : Promise.resolve(false)
+            )
+          )
+        : entries.map(() => false);
+    if (runId !== markRunId) return;
+
+    let pureTagCount = 0;
+
+    entries.forEach(({ el, pageName }, i) => {
       const isJournal = journalResults[i];
-      const shouldShow =
-        currentMode === "journal-only" ? isJournal : !isJournal;
+      const isPureTag = pageName
+        ? pureTagPages.has(pageName.toLowerCase())
+        : false;
+      if (isPureTag) {
+        pureTagCount += 1;
+      }
 
-      if (shouldShow) {
-        el.classList.add(SHOW_CLASS);
-      } else {
+      if (modeSnapshot === "all" && !hideTaggedSnapshot) {
+        el.classList.remove(SHOW_CLASS, HIDE_CLASS);
+        return;
+      }
+
+      const shouldShow = shouldShowReference({
+        mode: modeSnapshot,
+        hideTagged: hideTaggedSnapshot,
+        isJournal,
+        isPureTag,
+      });
+
+      if (modeSnapshot === "all") {
         el.classList.remove(SHOW_CLASS);
+        el.classList.toggle(HIDE_CLASS, !shouldShow);
+      } else {
+        el.classList.remove(HIDE_CLASS);
+        el.classList.toggle(SHOW_CLASS, shouldShow);
       }
     });
+
+    const toggleBtn = refSection.querySelector(
+      `.${TOGGLE_BTN_CLASS}`
+    ) as HTMLElement | null;
+    if (toggleBtn) {
+      const nextLabel =
+        pureTagCount > 0 ? `Hide Tagged (${pureTagCount})` : "Hide Tagged";
+      if (toggleBtn.textContent !== nextLabel) {
+        toggleBtn.textContent = nextLabel;
+      }
+      toggleBtn.classList.toggle("active", hideTaggedSnapshot);
+    }
   }
 }
 
 async function applyFilter(mode: FilterMode): Promise<void> {
   currentMode = mode;
-  updateHideStyle(mode);
-  if (mode !== "all") {
-    await markVisibleGroups();
-  }
-  // Update all button active states
+  updateHideStyle();
+
   const doc = getDoc();
   doc.querySelectorAll(`.${BTN_CLASS}`).forEach((b) => {
     const bEl = b as HTMLElement;
     bEl.classList.toggle("active", bEl.dataset.filterMode === mode);
   });
+
+  await markVisibleGroups();
+}
+
+async function toggleHideTagged(): Promise<void> {
+  hideTagged = !hideTagged;
+  updateHideStyle();
+
+  const doc = getDoc();
+  doc.querySelectorAll(`.${TOGGLE_BTN_CLASS}`).forEach((b) => {
+    (b as HTMLElement).classList.toggle("active", hideTagged);
+  });
+
+  await markVisibleGroups();
 }
 
 /**
@@ -150,7 +332,17 @@ function attachDelegate(): void {
   doc.addEventListener(
     "click",
     (e) => {
-      const btn = (e.target as HTMLElement).closest(`.${BTN_CLASS}`);
+      const target = e.target as HTMLElement;
+
+      const toggleBtn = target.closest(`.${TOGGLE_BTN_CLASS}`);
+      if (toggleBtn) {
+        e.stopPropagation();
+        e.preventDefault();
+        toggleHideTagged();
+        return;
+      }
+
+      const btn = target.closest(`.${BTN_CLASS}`);
       if (!btn) return;
 
       e.stopPropagation();
@@ -171,11 +363,11 @@ function attachDelegate(): void {
 
 function injectFilterBar(): void {
   const doc = getDoc();
-  doc.querySelectorAll(`.${FILTER_BAR_CLASS}`).forEach((el) => el.remove());
-
   const refSections = doc.querySelectorAll(".references.page-linked");
 
   refSections.forEach((refSection) => {
+    if (refSection.querySelector(`.${FILTER_BAR_CLASS}`)) return;
+
     // The DOM structure is:
     //   .references.page-linked > .content > .flex.flex-col > .content
     //     > .foldable-title.cursor   <-- clicking this folds/unfolds
@@ -190,8 +382,16 @@ function injectFilterBar(): void {
 
     const modes: { mode: FilterMode; label: string; title: string }[] = [
       { mode: "all", label: "All", title: "显示全部 linked references" },
-      { mode: "journal-only", label: "Journals", title: "仅显示 Journal 页面的引用" },
-      { mode: "non-journal-only", label: "Pages", title: "仅显示非 Journal 页面的引用" },
+      {
+        mode: "journal-only",
+        label: "Journals",
+        title: "仅显示 Journal 页面的引用",
+      },
+      {
+        mode: "non-journal-only",
+        label: "Pages",
+        title: "仅显示非 Journal 页面的引用",
+      },
     ];
 
     modes.forEach(({ mode, label, title }) => {
@@ -203,6 +403,16 @@ function injectFilterBar(): void {
       bar.appendChild(btn);
     });
 
+    const divider = doc.createElement("span");
+    divider.className = DIVIDER_CLASS;
+    bar.appendChild(divider);
+
+    const toggleBtn = doc.createElement("button");
+    toggleBtn.textContent = "Hide Tagged";
+    toggleBtn.title = "隐藏仅通过 tags:: 关联当前页面的引用";
+    toggleBtn.className = `${TOGGLE_BTN_CLASS}${hideTagged ? " active" : ""}`;
+    bar.appendChild(toggleBtn);
+
     // Insert AFTER .foldable-title as a sibling, so clicks on our bar
     // never bubble through the fold/unfold handler.
     if (foldableTitle) {
@@ -211,6 +421,11 @@ function injectFilterBar(): void {
       refSection.insertBefore(bar, refSection.firstChild);
     }
   });
+
+  updateHideStyle();
+  if (refSections.length > 0) {
+    markVisibleGroups();
+  }
 }
 
 function setupObserver(): void {
@@ -220,14 +435,22 @@ function setupObserver(): void {
   }
 
   const doc = getDoc();
-  const mainContent =
-    doc.getElementById("main-content-container") ||
+  // Observe #main-container (or #app-container) so both #main-content-container
+  // and #right-sidebar are covered.
+  const root =
+    doc.querySelector("#main-container") ||
     doc.getElementById("app-container") ||
-    doc.querySelector("#main-container");
-  if (!mainContent) return;
+    doc.getElementById("main-content-container");
+  if (!root) return;
 
   let timer: ReturnType<typeof setTimeout> | null = null;
-  observer = new MutationObserver(() => {
+  observer = new MutationObserver((mutations) => {
+    const hasRelevantMutation = mutations.some((m) => {
+      const target = m.target as Element | null;
+      return !target?.closest?.(`.${FILTER_BAR_CLASS}`);
+    });
+    if (!hasRelevantMutation) return;
+
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       const refSections = getDoc().querySelectorAll(".references.page-linked");
@@ -240,15 +463,14 @@ function setupObserver(): void {
         });
         if (needsInject) {
           injectFilterBar();
-        }
-        if (currentMode !== "all") {
+        } else {
           markVisibleGroups();
         }
       }
     }, 200);
   });
 
-  observer.observe(mainContent, {
+  observer.observe(root, {
     childList: true,
     subtree: true,
   });
@@ -260,10 +482,12 @@ function main() {
   logseq.provideStyle(`
     .${FILTER_BAR_CLASS} {
       display: flex;
+      align-items: center;
       gap: 4px;
       padding: 4px 0;
     }
-    .${BTN_CLASS} {
+    .${BTN_CLASS},
+    .${TOGGLE_BTN_CLASS} {
       padding: 1px 8px;
       border-radius: 4px;
       border: 1px solid var(--ls-border-color, #d1d5db);
@@ -275,13 +499,22 @@ function main() {
       transition: all 0.15s ease;
       white-space: nowrap;
     }
-    .${BTN_CLASS}:hover {
+    .${BTN_CLASS}:hover,
+    .${TOGGLE_BTN_CLASS}:hover {
       background: var(--ls-quaternary-background-color, #f3f4f6);
     }
-    .${BTN_CLASS}.active {
+    .${BTN_CLASS}.active,
+    .${TOGGLE_BTN_CLASS}.active {
       background: var(--ls-active-primary-color, #4f46e5);
       color: #fff;
       border-color: var(--ls-active-primary-color, #4f46e5);
+    }
+    .${DIVIDER_CLASS} {
+      width: 1px;
+      height: 14px;
+      margin: 0 2px;
+      background: var(--ls-border-color, #d1d5db);
+      opacity: 0.7;
     }
   `);
 
@@ -289,15 +522,23 @@ function main() {
   attachDelegate();
 
   logseq.App.onRouteChanged(() => {
+    if (routeTimer) clearTimeout(routeTimer);
+    if (initTimer) {
+      clearTimeout(initTimer);
+      initTimer = null;
+    }
     currentMode = "all";
-    updateHideStyle("all");
-    setTimeout(() => {
+    pureTagCache.clear();
+    updateHideStyle();
+    routeTimer = setTimeout(() => {
+      routeTimer = null;
       injectFilterBar();
       setupObserver();
     }, 800);
   });
 
-  setTimeout(() => {
+  initTimer = setTimeout(() => {
+    initTimer = null;
     injectFilterBar();
     setupObserver();
   }, 1500);

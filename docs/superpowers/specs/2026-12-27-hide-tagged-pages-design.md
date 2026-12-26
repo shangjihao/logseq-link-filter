@@ -15,13 +15,15 @@ Logseq's `Linked References` section includes pages whose only connection to the
   - Never accidentally hide pages that have real body-block references to the current page.
 
 ## Approaches Considered
-1. **Approach A — Dedicated `Tagged` tab + push to bottom in `All`**: Adds a 4th mutually exclusive filter (`Tagged`) and uses CSS flex `order` to push tagged items to the bottom in `All`. Keeps everything visible in `All`, but still duplicates Logseq's native `Pages tagged with ...` section.
-2. **Approach B — Independent `Hide Tagged` toggle (Chosen)**: Keeps `All | Journals | Pages` as the three primary filters and adds a separated toggle button (`Hide Tagged`) on the right. Eliminates duplication cleanly across both `All` and `Pages` views.
+1. **Approach A — Dedicated `Tagged` tab + push to bottom in `All`**: Adds a 4th mutually exclusive filter (`Tagged`) and uses CSS flex `order` to push tagged items to the bottom in `All`.
+2. **Approach B — Independent `Hide Tagged` toggle in filter bar**: Keeps `All | Journals | Pages` and adds a prominent `Hide Tagged` button in the filter bar. Gives too much visual prominence to a rarely toggled control.
+3. **Approach C — Collapsed `▸ Tagged Pages (N)` footer at the bottom (Chosen)**: Keeps the top filter bar clean (`All | Journals | Pages`) and moves pure-tag linked references to the bottom via CSS flex `order`, collapsed by default under a subtle `▸ Tagged Pages (N)` toggle.
 
 ## Design Decisions
-- **UI layout** (proposed defaults — adjustable):
-  - Filter bar: `[ All ] [ Journals ] [ Pages ]  |  [ Hide Tagged ]` (shows count like `Hide Tagged (3)` when pure-tag items exist on the current page, so hidden items are transparent to the user).
-  - `Hide Tagged` defaults to **on** (`true`) and persists across route changes (unlike `All / Journals / Pages`, which still resets to `All` on route change).
+- **UI layout**:
+  - Top filter bar stays clean: `[ All ] [ Journals ] [ Pages ]`.
+  - When pure-tag references exist in the active filter mode, a subtle collapsible button `▸ Tagged Pages (N)` is rendered at the bottom of the list (collapsed by default per section; clicking toggles to `▾ Tagged Pages (N)` and reveals the pure-tag items directly below it via CSS flex `order`).
+  - If no pure-tag references match the active mode (e.g., `Journals` mode), the footer is not shown.
 - **Pure-tag detection** (via Logseq Plugin API):
   - Query `logseq.Editor.getPageLinkedReferences(targetPageName)` to get `[refPage, blocks][]`.
   - A referencing page is a pure-tag reference iff `blocks.length > 0` and every block `b` in `blocks`:

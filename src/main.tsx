@@ -12,7 +12,6 @@ import {
 const pluginId = PL.id;
 
 let currentMode: FilterMode = "all";
-let hideTagged = true;
 let observer: MutationObserver | null = null;
 const journalCache = new Map<string, boolean>();
 const pureTagCache = new Map<string, { pages: Set<string>; ts: number }>();
@@ -27,8 +26,9 @@ const SHOW_CLASS = "link-filter-show";
 const HIDE_CLASS = "link-filter-hide";
 const FILTER_BAR_CLASS = `${pluginId}-filter-bar`;
 const BTN_CLASS = "link-filter-btn";
-const TOGGLE_BTN_CLASS = "link-filter-toggle-btn";
-const DIVIDER_CLASS = "link-filter-divider";
+const TAGGED_CONTAINER_CLASS = "link-filter-tagged-container";
+const TAGGED_ITEM_CLASS = "link-filter-tagged-item";
+const TAGGED_HEADER_CLASS = "link-filter-tagged-header";
 
 function getDoc(): Document {
   return top?.document ?? parent.document;
@@ -158,29 +158,64 @@ function getRefGroupPageName(group: Element): string | null {
 }
 
 /**
+ * Find the lowest common list container for `.references-blocks-item` elements
+ * inside a reference section, so CSS flex ordering works even if each item is
+ * wrapped in an intermediate container (e.g. `.lazy-visibility`).
+ */
+function findItemsListContainer(
+  refSection: Element,
+  items: HTMLElement[]
+): HTMLElement | null {
+  if (items.length === 0) return null;
+  if (items.length === 1) {
+    const refsBlocks = items[0].closest(".references-blocks");
+    if (refsBlocks && refSection.contains(refsBlocks)) {
+      return refsBlocks as HTMLElement;
+    }
+    return items[0].parentElement;
+  }
+
+  let ancestor: HTMLElement | null = items[0].parentElement;
+  while (ancestor && refSection.contains(ancestor)) {
+    if (items.every((item) => ancestor!.contains(item))) {
+      return ancestor;
+    }
+    ancestor = ancestor.parentElement;
+  }
+
+  return items[0].parentElement;
+}
+
+function getDirectChildOf(
+  container: HTMLElement,
+  descendant: HTMLElement
+): HTMLElement {
+  let curr: HTMLElement = descendant;
+  while (curr.parentElement && curr.parentElement !== container) {
+    curr = curr.parentElement;
+  }
+  return curr;
+}
+
+function isTaggedExpanded(refSection: Element): boolean {
+  return (refSection as HTMLElement).dataset.taggedExpanded === "true";
+}
+
+function setTaggedExpanded(refSection: Element, expanded: boolean): void {
+  (refSection as HTMLElement).dataset.taggedExpanded = expanded
+    ? "true"
+    : "false";
+}
+
+/**
  * CSS-level filtering:
- * - When mode is "journal-only" or "non-journal-only", hide all items up front and
+ * - In "all" mode, only hide items explicitly marked with HIDE_CLASS (collapsed
+ *   pure-tag items), so normal items never flicker on load/expand.
+ * - In "journal-only" / "non-journal-only" mode, hide all items up front and
  *   only reveal items marked with SHOW_CLASS.
- * - When mode is "all" and hideTagged is true, only hide items explicitly marked with
- *   HIDE_CLASS so normal items never flicker while loading or expanding.
- * - When mode is "all" and hideTagged is false, remove the stylesheet entirely.
  */
 function updateHideStyle(): void {
   const doc = getDoc();
-
-  if (currentMode === "all" && !hideTagged) {
-    if (hideStyleEl?.parentNode) {
-      hideStyleEl.parentNode.removeChild(hideStyleEl);
-    }
-    hideStyleEl = null;
-    doc.querySelectorAll(`.${SHOW_CLASS}`).forEach((el) => {
-      el.classList.remove(SHOW_CLASS);
-    });
-    doc.querySelectorAll(`.${HIDE_CLASS}`).forEach((el) => {
-      el.classList.remove(HIDE_CLASS);
-    });
-    return;
-  }
 
   if (!hideStyleEl) {
     hideStyleEl = doc.createElement("style");
@@ -193,20 +228,20 @@ function updateHideStyle(): void {
       el.classList.remove(SHOW_CLASS);
     });
     hideStyleEl.textContent = `
-      .references.page-linked .references-blocks-item.${HIDE_CLASS} {
+      .references.page-linked .${HIDE_CLASS} {
         display: none !important;
       }
     `;
   } else {
-    doc.querySelectorAll(`.${HIDE_CLASS}`).forEach((el) => {
-      el.classList.remove(HIDE_CLASS);
-    });
     hideStyleEl.textContent = `
       .references.page-linked .references-blocks-item {
         display: none !important;
       }
       .references.page-linked .references-blocks-item.${SHOW_CLASS} {
         display: block !important;
+      }
+      .references.page-linked .${HIDE_CLASS} {
+        display: none !important;
       }
     `;
   }
@@ -219,18 +254,22 @@ async function markVisibleGroups(): Promise<void> {
   if (refSections.length === 0) return;
 
   const modeSnapshot = currentMode;
-  const hideTaggedSnapshot = hideTagged;
 
   for (const refSection of refSections) {
-    const groups = refSection.querySelectorAll(".references-blocks-item");
+    const groups = Array.from(
+      refSection.querySelectorAll(".references-blocks-item")
+    ) as HTMLElement[];
 
-    const entries: { el: HTMLElement; pageName: string | null }[] = [];
-    for (const group of groups) {
-      entries.push({
-        el: group as HTMLElement,
-        pageName: getRefGroupPageName(group),
-      });
+    if (groups.length === 0) {
+      const staleHeader = refSection.querySelector(`.${TAGGED_HEADER_CLASS}`);
+      if (staleHeader) staleHeader.remove();
+      continue;
     }
+
+    const entries = groups.map((el) => ({
+      el,
+      pageName: getRefGroupPageName(el),
+    }));
 
     const targetPageName = await getSectionTargetPageName(refSection);
     if (runId !== markRunId) return;
@@ -250,48 +289,71 @@ async function markVisibleGroups(): Promise<void> {
         : entries.map(() => false);
     if (runId !== markRunId) return;
 
-    let pureTagCount = 0;
+    const listContainer = findItemsListContainer(refSection, groups);
+    const expanded = isTaggedExpanded(refSection);
+    let taggedInModeCount = 0;
 
     entries.forEach(({ el, pageName }, i) => {
       const isJournal = journalResults[i];
       const isPureTag = pageName
         ? pureTagPages.has(pageName.toLowerCase())
         : false;
-      if (isPureTag) {
-        pureTagCount += 1;
+      const itemRoot = listContainer ? getDirectChildOf(listContainer, el) : el;
+
+      const belongsToMode = shouldShowReference({
+        mode: modeSnapshot,
+        hideTagged: false,
+        isJournal,
+        isPureTag,
+      });
+
+      if (isPureTag && belongsToMode) {
+        taggedInModeCount += 1;
       }
 
-      if (modeSnapshot === "all" && !hideTaggedSnapshot) {
-        el.classList.remove(SHOW_CLASS, HIDE_CLASS);
-        return;
-      }
+      itemRoot.classList.toggle(TAGGED_ITEM_CLASS, isPureTag);
 
       const shouldShow = shouldShowReference({
         mode: modeSnapshot,
-        hideTagged: hideTaggedSnapshot,
+        hideTagged: !expanded,
         isJournal,
         isPureTag,
       });
 
       if (modeSnapshot === "all") {
         el.classList.remove(SHOW_CLASS);
-        el.classList.toggle(HIDE_CLASS, !shouldShow);
+        itemRoot.classList.toggle(HIDE_CLASS, !shouldShow);
       } else {
-        el.classList.remove(HIDE_CLASS);
+        itemRoot.classList.toggle(HIDE_CLASS, isPureTag && !expanded);
         el.classList.toggle(SHOW_CLASS, shouldShow);
       }
     });
 
-    const toggleBtn = refSection.querySelector(
-      `.${TOGGLE_BTN_CLASS}`
-    ) as HTMLElement | null;
-    if (toggleBtn) {
-      const nextLabel =
-        pureTagCount > 0 ? `Hide Tagged (${pureTagCount})` : "Hide Tagged";
-      if (toggleBtn.textContent !== nextLabel) {
-        toggleBtn.textContent = nextLabel;
+    if (listContainer) {
+      if (taggedInModeCount > 0) {
+        listContainer.classList.add(TAGGED_CONTAINER_CLASS);
+        let header = listContainer.querySelector(
+          `:scope > .${TAGGED_HEADER_CLASS}`
+        ) as HTMLButtonElement | null;
+        if (!header) {
+          header = doc.createElement("button");
+          header.type = "button";
+          header.className = TAGGED_HEADER_CLASS;
+          header.title = "点击展开或折叠仅通过 tags:: 关联当前页面的引用";
+          listContainer.appendChild(header);
+        }
+        const arrow = expanded ? "▾" : "▸";
+        const nextLabel = `${arrow} Tagged Pages (${taggedInModeCount})`;
+        if (header.textContent !== nextLabel) {
+          header.textContent = nextLabel;
+        }
+      } else {
+        const existingHeader = listContainer.querySelector(
+          `:scope > .${TAGGED_HEADER_CLASS}`
+        );
+        if (existingHeader) existingHeader.remove();
+        listContainer.classList.remove(TAGGED_CONTAINER_CLASS);
       }
-      toggleBtn.classList.toggle("active", hideTaggedSnapshot);
     }
   }
 }
@@ -304,18 +366,6 @@ async function applyFilter(mode: FilterMode): Promise<void> {
   doc.querySelectorAll(`.${BTN_CLASS}`).forEach((b) => {
     const bEl = b as HTMLElement;
     bEl.classList.toggle("active", bEl.dataset.filterMode === mode);
-  });
-
-  await markVisibleGroups();
-}
-
-async function toggleHideTagged(): Promise<void> {
-  hideTagged = !hideTagged;
-  updateHideStyle();
-
-  const doc = getDoc();
-  doc.querySelectorAll(`.${TOGGLE_BTN_CLASS}`).forEach((b) => {
-    (b as HTMLElement).classList.toggle("active", hideTagged);
   });
 
   await markVisibleGroups();
@@ -334,11 +384,15 @@ function attachDelegate(): void {
     (e) => {
       const target = e.target as HTMLElement;
 
-      const toggleBtn = target.closest(`.${TOGGLE_BTN_CLASS}`);
-      if (toggleBtn) {
+      const taggedHeader = target.closest(`.${TAGGED_HEADER_CLASS}`);
+      if (taggedHeader) {
         e.stopPropagation();
         e.preventDefault();
-        toggleHideTagged();
+        const refSection = taggedHeader.closest(".references.page-linked");
+        if (refSection) {
+          setTaggedExpanded(refSection, !isTaggedExpanded(refSection));
+          markVisibleGroups();
+        }
         return;
       }
 
@@ -403,16 +457,6 @@ function injectFilterBar(): void {
       bar.appendChild(btn);
     });
 
-    const divider = doc.createElement("span");
-    divider.className = DIVIDER_CLASS;
-    bar.appendChild(divider);
-
-    const toggleBtn = doc.createElement("button");
-    toggleBtn.textContent = "Hide Tagged";
-    toggleBtn.title = "隐藏仅通过 tags:: 关联当前页面的引用";
-    toggleBtn.className = `${TOGGLE_BTN_CLASS}${hideTagged ? " active" : ""}`;
-    bar.appendChild(toggleBtn);
-
     // Insert AFTER .foldable-title as a sibling, so clicks on our bar
     // never bubble through the fold/unfold handler.
     if (foldableTitle) {
@@ -447,7 +491,28 @@ function setupObserver(): void {
   observer = new MutationObserver((mutations) => {
     const hasRelevantMutation = mutations.some((m) => {
       const target = m.target as Element | null;
-      return !target?.closest?.(`.${FILTER_BAR_CLASS}`);
+      if (
+        target?.closest?.(`.${FILTER_BAR_CLASS}`) ||
+        target?.closest?.(`.${TAGGED_HEADER_CLASS}`)
+      ) {
+        return false;
+      }
+      // Ignore adding/removing our own tagged header node
+      const onlyOwnNodes = (nodes: NodeList) =>
+        nodes.length > 0 &&
+        Array.from(nodes).every(
+          (n) =>
+            n.nodeType === 1 &&
+            ((n as Element).classList.contains(TAGGED_HEADER_CLASS) ||
+              (n as Element).classList.contains(FILTER_BAR_CLASS))
+        );
+      if (
+        (m.addedNodes.length === 0 || onlyOwnNodes(m.addedNodes)) &&
+        (m.removedNodes.length === 0 || onlyOwnNodes(m.removedNodes))
+      ) {
+        return false;
+      }
+      return true;
     });
     if (!hasRelevantMutation) return;
 
@@ -486,8 +551,7 @@ function main() {
       gap: 4px;
       padding: 4px 0;
     }
-    .${BTN_CLASS},
-    .${TOGGLE_BTN_CLASS} {
+    .${BTN_CLASS} {
       padding: 1px 8px;
       border-radius: 4px;
       border: 1px solid var(--ls-border-color, #d1d5db);
@@ -499,22 +563,40 @@ function main() {
       transition: all 0.15s ease;
       white-space: nowrap;
     }
-    .${BTN_CLASS}:hover,
-    .${TOGGLE_BTN_CLASS}:hover {
+    .${BTN_CLASS}:hover {
       background: var(--ls-quaternary-background-color, #f3f4f6);
     }
-    .${BTN_CLASS}.active,
-    .${TOGGLE_BTN_CLASS}.active {
+    .${BTN_CLASS}.active {
       background: var(--ls-active-primary-color, #4f46e5);
       color: #fff;
       border-color: var(--ls-active-primary-color, #4f46e5);
     }
-    .${DIVIDER_CLASS} {
-      width: 1px;
-      height: 14px;
-      margin: 0 2px;
-      background: var(--ls-border-color, #d1d5db);
-      opacity: 0.7;
+    .${TAGGED_CONTAINER_CLASS} {
+      display: flex !important;
+      flex-direction: column !important;
+    }
+    .${TAGGED_HEADER_CLASS} {
+      order: 9998;
+      align-self: flex-start;
+      margin-top: 8px;
+      padding: 2px 6px;
+      border: none;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--ls-secondary-text-color, #6b7280);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      line-height: 1.6;
+      opacity: 0.8;
+      transition: background 0.15s ease, opacity 0.15s ease;
+    }
+    .${TAGGED_HEADER_CLASS}:hover {
+      background: var(--ls-quaternary-background-color, #f3f4f6);
+      opacity: 1;
+    }
+    .${TAGGED_ITEM_CLASS} {
+      order: 9999;
     }
   `);
 

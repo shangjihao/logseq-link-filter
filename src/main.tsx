@@ -10,6 +10,12 @@ import {
   parseJournalDay,
   planReferenceLayout,
 } from "./grouping";
+import {
+  type RefBlockLike,
+  type RefPageLike,
+  buildPureTagPageSet,
+  getTargetPageNames,
+} from "./tag-filter";
 
 const pluginId = PL.id;
 
@@ -22,6 +28,7 @@ const HEAD_SEC_CLASS = "lf-head-sec";
 const HEAD_SEC_FIRST_CLASS = "lf-head-sec-first";
 const HEAD_MONTH_CLASS = "lf-head-month";
 const HEAD_YEAR_CLASS = "lf-head-year";
+const HEAD_TAGGED_CLASS = "lf-head-tagged";
 const FILTER_HIDDEN_CLASS = "lf-filter-hidden";
 const YEAR_FOLD_CLASS = "lf-year-fold";
 const YEAR_HIDDEN_CLASS = "lf-year-hidden";
@@ -31,7 +38,10 @@ let observer: MutationObserver | null = null;
 let delegateHandler: ((e: MouseEvent) => void) | null = null;
 
 const pageMetaCache = new Map<string, PageMeta>();
+const pureTagCache = new Map<string, { pages: Set<string>; ts: number }>();
+const PURE_TAG_CACHE_TTL_MS = 3000;
 let expandedYearsBySection = new WeakMap<Element, Set<number>>();
+let expandedTaggedSections = new WeakSet<Element>();
 const sectionLayoutGen = new WeakMap<Element, number>();
 
 function getDoc(): Document {
@@ -73,11 +83,98 @@ async function getPageMeta(pageName: string): Promise<PageMeta> {
   }
 }
 
+async function getSectionTargetPageName(
+  refSection: Element
+): Promise<string | null> {
+  const sidebarItem = refSection.closest(".sidebar-item");
+  const container = sidebarItem || refSection.closest(".page");
+
+  if (container) {
+    const dataPage = container.getAttribute("data-page");
+    if (dataPage?.trim()) return dataPage.trim();
+
+    const refSelectors = [
+      ".ls-page-title [data-ref]",
+      "h1.page-title [data-ref]",
+      ".page-title [data-ref]",
+      ".sidebar-item-header [data-ref]",
+      "h1.page-title[data-ref]",
+      ".page-title[data-ref]",
+      "h1.title[data-ref]",
+    ];
+    for (const sel of refSelectors) {
+      const el = container.querySelector(sel);
+      const dataRef = el?.getAttribute("data-ref");
+      if (dataRef?.trim()) return dataRef.trim();
+    }
+
+    const titleEl = container.querySelector(
+      ".ls-page-title .title, .page-title .title, h1.page-title, .page-title, h1.title"
+    );
+    const text = titleEl?.textContent?.trim();
+    if (text) return text;
+  }
+
+  // Never fall back to main pane's current page for a sidebar card
+  if (sidebarItem) {
+    return null;
+  }
+
+  try {
+    const currentPage = await logseq.Editor.getCurrentPage();
+    if (currentPage) {
+      if (
+        typeof currentPage.originalName === "string" &&
+        currentPage.originalName
+      ) {
+        return currentPage.originalName;
+      }
+      if (typeof currentPage.name === "string" && currentPage.name) {
+        return currentPage.name;
+      }
+    }
+  } catch {
+    // ignore and fall through
+  }
+
+  return null;
+}
+
+async function getPureTagPagesForTarget(
+  targetPageName: string
+): Promise<Set<string>> {
+  const key = targetPageName.toLowerCase();
+  const cached = pureTagCache.get(key);
+  if (cached && Date.now() - cached.ts < PURE_TAG_CACHE_TTL_MS) {
+    return cached.pages;
+  }
+
+  try {
+    const [targetPage, linkedRefs] = await Promise.all([
+      logseq.Editor.getPage(targetPageName),
+      logseq.Editor.getPageLinkedReferences(targetPageName),
+    ]);
+
+    const targetNames = getTargetPageNames(
+      targetPage?.originalName || targetPage?.name || targetPageName,
+      targetPage?.properties?.alias
+    );
+    const pages = buildPureTagPageSet(
+      linkedRefs as Array<[RefPageLike, RefBlockLike[]]> | null,
+      targetNames
+    );
+    pureTagCache.set(key, { pages, ts: Date.now() });
+    return pages;
+  } catch {
+    return new Set<string>();
+  }
+}
+
 function extractPageNameFromScope(scope: Element): string | null {
   const dataRefEl = scope.querySelector("[data-ref]");
   if (dataRefEl) {
     const ref = dataRefEl.getAttribute("data-ref");
-    if (ref) return ref;
+    if (ref?.trim()) return ref.trim();
   }
 
   const pageRef = scope.querySelector(".page-ref");
@@ -87,7 +184,8 @@ function extractPageNameFromScope(scope: Element): string | null {
 
   const anchor = scope.querySelector("a[data-page-name]");
   if (anchor) {
-    return anchor.getAttribute("data-page-name");
+    const name = anchor.getAttribute("data-page-name");
+    if (name?.trim()) return name.trim();
   }
 
   return null;
@@ -164,6 +262,16 @@ function renderSlotHeaders(
       if (isFirstVisible && idx === 0) {
         cls += ` ${HEAD_SEC_FIRST_CLASS}`;
       }
+    } else if (h.kind === "tagged") {
+      cls += ` ${HEAD_SEC_CLASS} ${HEAD_TAGGED_CLASS}${h.open ? " is-open" : ""}`;
+      if (isFirstVisible && idx === 0) {
+        cls += ` ${HEAD_SEC_FIRST_CLASS}`;
+      }
+      el.title = h.open
+        ? "点击折叠仅通过 tags:: 关联当前页面的引用"
+        : "点击展开仅通过 tags:: 关联当前页面的引用";
+      el.setAttribute("role", "button");
+      el.setAttribute("aria-expanded", h.open ? "true" : "false");
     } else if (h.kind === "month") {
       cls += ` ${HEAD_MONTH_CLASS}`;
     } else if (h.kind === "year") {
@@ -245,13 +353,22 @@ async function layoutRefSection(refSection: Element): Promise<void> {
     return;
   }
 
-  const metas = await Promise.all(
-    entries.map(({ pageName }) =>
-      pageName
-        ? getPageMeta(pageName)
-        : Promise.resolve<PageMeta>({ isJournal: false, journalDate: null })
-    )
-  );
+  const [metas, targetPageName] = await Promise.all([
+    Promise.all(
+      entries.map(({ pageName }) =>
+        pageName
+          ? getPageMeta(pageName)
+          : Promise.resolve<PageMeta>({ isJournal: false, journalDate: null })
+      )
+    ),
+    getSectionTargetPageName(refSection),
+  ]);
+
+  if (sectionLayoutGen.get(refSection) !== gen) return;
+
+  const pureTagPages = targetPageName
+    ? await getPureTagPagesForTarget(targetPageName)
+    : new Set<string>();
 
   // Abort if a newer layout pass started while awaiting metadata
   if (sectionLayoutGen.get(refSection) !== gen) return;
@@ -259,11 +376,15 @@ async function layoutRefSection(refSection: Element): Promise<void> {
   const inputs: RefItemInput[] = entries.map((entry, idx) => ({
     id: entry.id,
     meta: metas[idx],
+    isPureTag: entry.pageName
+      ? pureTagPages.has(entry.pageName.toLowerCase())
+      : false,
   }));
 
   const planned = planReferenceLayout(inputs, {
     mode: currentMode,
     expandedYears: getExpandedYears(refSection),
+    taggedExpanded: expandedTaggedSections.has(refSection),
   });
 
   const doc = getDoc();
@@ -300,8 +421,8 @@ async function applyFilter(mode: FilterMode): Promise<void> {
 
 /**
  * Attach a single delegated click handler on a stable ancestor.
- * Handles both the filter buttons and collapsible year headers, surviving
- * DOM re-renders of the reference section.
+ * Handles filter buttons, collapsible year headers, and collapsible Tagged Pages headers,
+ * surviving DOM re-renders of the reference section.
  */
 function attachDelegate(): void {
   if (delegateHandler) return;
@@ -318,6 +439,22 @@ function attachDelegate(): void {
       const mode = btn.dataset.filterMode as FilterMode | undefined;
       if (mode) {
         void applyFilter(mode);
+      }
+      return;
+    }
+
+    const taggedHead = target.closest<HTMLElement>(`.${HEAD_TAGGED_CLASS}`);
+    if (taggedHead) {
+      e.stopPropagation();
+      e.preventDefault();
+      const refSection = taggedHead.closest(".references.page-linked");
+      if (refSection) {
+        if (expandedTaggedSections.has(refSection)) {
+          expandedTaggedSections.delete(refSection);
+        } else {
+          expandedTaggedSections.add(refSection);
+        }
+        void layoutRefSection(refSection);
       }
       return;
     }
@@ -457,6 +594,9 @@ function setupObserver(): void {
 
 function cleanupDom(): void {
   const doc = getDoc();
+  doc
+    .querySelectorAll(`style[data-injected-by="${pluginId}"]`)
+    .forEach((el) => el.remove());
   doc.querySelectorAll(`.${FILTER_BAR_CLASS}`).forEach((el) => el.remove());
   doc.querySelectorAll(`.${HEADS_CLASS}`).forEach((el) => el.remove());
   doc
@@ -484,6 +624,9 @@ function refreshAll(): void {
 
 function main() {
   console.info(`#${pluginId}: MAIN`);
+
+  // Clean up any leftover style/DOM from a previous plugin load before starting
+  cleanupDom();
 
   logseq.provideStyle(`
     .${FILTER_BAR_CLASS} {
@@ -517,7 +660,7 @@ function main() {
       order: 1000000;
     }
 
-    /* Filter / collapsed-year visibility (never touches block styles) */
+    /* Filter / collapsed-year / collapsed-tagged visibility (never touches block styles) */
     .references.page-linked .${FILTER_HIDDEN_CLASS},
     .references.page-linked .${YEAR_HIDDEN_CLASS} {
       display: none !important;
@@ -526,7 +669,7 @@ function main() {
       display: none !important;
     }
 
-    /* Section / month / collapsible year headers */
+    /* Section / month / collapsible year & tagged headers */
     .references.page-linked .${HEADS_CLASS} {
       padding: 2px 0;
     }
@@ -551,19 +694,28 @@ function main() {
       margin-top: 8px;
       font-weight: 600;
     }
-    .references.page-linked .${HEAD_YEAR_CLASS} {
-      margin-top: 6px;
-      font-weight: 600;
+    .references.page-linked .${HEAD_YEAR_CLASS},
+    .references.page-linked .${HEAD_TAGGED_CLASS} {
       cursor: pointer;
       user-select: none;
     }
-    .references.page-linked .${HEAD_YEAR_CLASS}::before {
+    .references.page-linked .${HEAD_YEAR_CLASS} {
+      margin-top: 6px;
+      font-weight: 600;
+    }
+    .references.page-linked .${HEAD_TAGGED_CLASS} {
+      color: var(--ls-secondary-text-color, #6b7280);
+    }
+    .references.page-linked .${HEAD_YEAR_CLASS}::before,
+    .references.page-linked .${HEAD_TAGGED_CLASS}::before {
       content: "▸ ";
     }
-    .references.page-linked .${HEAD_YEAR_CLASS}.is-open::before {
+    .references.page-linked .${HEAD_YEAR_CLASS}.is-open::before,
+    .references.page-linked .${HEAD_TAGGED_CLASS}.is-open::before {
       content: "▾ ";
     }
-    .references.page-linked .${HEAD_YEAR_CLASS}:hover {
+    .references.page-linked .${HEAD_YEAR_CLASS}:hover,
+    .references.page-linked .${HEAD_TAGGED_CLASS}:hover {
       color: var(--ls-link-text-color, var(--ls-active-primary-color, #4f46e5));
     }
   `);
@@ -573,7 +725,9 @@ function main() {
 
   logseq.App.onRouteChanged(() => {
     currentMode = "all";
+    pureTagCache.clear();
     expandedYearsBySection = new WeakMap<Element, Set<number>>();
+    expandedTaggedSections = new WeakSet<Element>();
     setTimeout(() => {
       refreshAll();
       setupObserver();

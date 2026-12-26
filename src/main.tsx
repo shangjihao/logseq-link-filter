@@ -17,7 +17,7 @@ const journalCache = new Map<string, boolean>();
 const pureTagCache = new Map<string, { pages: Set<string>; ts: number }>();
 const PURE_TAG_CACHE_TTL_MS = 3000;
 let hideStyleEl: HTMLStyleElement | null = null;
-let delegateAttached = false;
+let clickHandler: ((e: Event) => void) | null = null;
 let markRunId = 0;
 let routeTimer: ReturnType<typeof setTimeout> | null = null;
 let initTimer: ReturnType<typeof setTimeout> | null = null;
@@ -217,6 +217,17 @@ function setTaggedExpanded(refSection: Element, expanded: boolean): void {
 function updateHideStyle(): void {
   const doc = getDoc();
 
+  // Reuse or deduplicate any existing style elements from prior plugin loads
+  const existingStyles = Array.from(
+    doc.querySelectorAll(`style[data-injected-by="${pluginId}"]`)
+  ) as HTMLStyleElement[];
+  if (!hideStyleEl || !hideStyleEl.isConnected) {
+    hideStyleEl = existingStyles[0] ?? null;
+  }
+  existingStyles.forEach((el) => {
+    if (el !== hideStyleEl) el.remove();
+  });
+
   if (!hideStyleEl) {
     hideStyleEl = doc.createElement("style");
     hideStyleEl.setAttribute("data-injected-by", pluginId);
@@ -228,7 +239,7 @@ function updateHideStyle(): void {
       el.classList.remove(SHOW_CLASS);
     });
     hideStyleEl.textContent = `
-      .references.page-linked .${HIDE_CLASS} {
+      .references.page-linked .references-blocks-item.${HIDE_CLASS} {
         display: none !important;
       }
     `;
@@ -240,7 +251,7 @@ function updateHideStyle(): void {
       .references.page-linked .references-blocks-item.${SHOW_CLASS} {
         display: block !important;
       }
-      .references.page-linked .${HIDE_CLASS} {
+      .references.page-linked .references-blocks-item.${HIDE_CLASS} {
         display: none !important;
       }
     `;
@@ -299,6 +310,9 @@ async function markVisibleGroups(): Promise<void> {
         ? pureTagPages.has(pageName.toLowerCase())
         : false;
       const itemRoot = listContainer ? getDirectChildOf(listContainer, el) : el;
+      const isDedicatedRoot =
+        itemRoot === el ||
+        itemRoot.querySelectorAll(".references-blocks-item").length === 1;
 
       const belongsToMode = shouldShowReference({
         mode: modeSnapshot,
@@ -311,7 +325,9 @@ async function markVisibleGroups(): Promise<void> {
         taggedInModeCount += 1;
       }
 
-      itemRoot.classList.toggle(TAGGED_ITEM_CLASS, isPureTag);
+      if (isDedicatedRoot) {
+        itemRoot.classList.toggle(TAGGED_ITEM_CLASS, isPureTag);
+      }
 
       const shouldShow = shouldShowReference({
         mode: modeSnapshot,
@@ -322,9 +338,9 @@ async function markVisibleGroups(): Promise<void> {
 
       if (modeSnapshot === "all") {
         el.classList.remove(SHOW_CLASS);
-        itemRoot.classList.toggle(HIDE_CLASS, !shouldShow);
+        el.classList.toggle(HIDE_CLASS, !shouldShow);
       } else {
-        itemRoot.classList.toggle(HIDE_CLASS, isPureTag && !expanded);
+        el.classList.toggle(HIDE_CLASS, isPureTag && !expanded);
         el.classList.toggle(SHOW_CLASS, shouldShow);
       }
     });
@@ -376,43 +392,61 @@ async function applyFilter(mode: FilterMode): Promise<void> {
  * This survives DOM re-renders of the reference section.
  */
 function attachDelegate(): void {
-  if (delegateAttached) return;
+  if (clickHandler) return;
 
   const doc = getDoc();
-  doc.addEventListener(
-    "click",
-    (e) => {
-      const target = e.target as HTMLElement;
+  clickHandler = (e: Event) => {
+    const target = e.target as HTMLElement;
 
-      const taggedHeader = target.closest(`.${TAGGED_HEADER_CLASS}`);
-      if (taggedHeader) {
-        e.stopPropagation();
-        e.preventDefault();
-        const refSection = taggedHeader.closest(".references.page-linked");
-        if (refSection) {
-          setTaggedExpanded(refSection, !isTaggedExpanded(refSection));
-          markVisibleGroups();
-        }
-        return;
-      }
-
-      const btn = target.closest(`.${BTN_CLASS}`);
-      if (!btn) return;
-
+    const taggedHeader = target.closest(`.${TAGGED_HEADER_CLASS}`);
+    if (taggedHeader) {
       e.stopPropagation();
       e.preventDefault();
-
-      const mode = (btn as HTMLElement).dataset.filterMode as
-        | FilterMode
-        | undefined;
-      if (mode) {
-        applyFilter(mode);
+      const refSection = taggedHeader.closest(".references.page-linked");
+      if (refSection) {
+        setTaggedExpanded(refSection, !isTaggedExpanded(refSection));
+        markVisibleGroups();
       }
-    },
-    true // capture phase, so we intercept before Logseq's handlers
-  );
+      return;
+    }
 
-  delegateAttached = true;
+    const btn = target.closest(`.${BTN_CLASS}`);
+    if (!btn) return;
+
+    e.stopPropagation();
+    e.preventDefault();
+
+    const mode = (btn as HTMLElement).dataset.filterMode as
+      | FilterMode
+      | undefined;
+    if (mode) {
+      applyFilter(mode);
+    }
+  };
+  doc.addEventListener("click", clickHandler, true);
+}
+
+function cleanupInjectedDom(): void {
+  const doc = getDoc();
+  doc
+    .querySelectorAll(`style[data-injected-by="${pluginId}"]`)
+    .forEach((el) => el.remove());
+  hideStyleEl = null;
+
+  doc.querySelectorAll(`.${FILTER_BAR_CLASS}`).forEach((el) => el.remove());
+  doc.querySelectorAll(`.${TAGGED_HEADER_CLASS}`).forEach((el) => el.remove());
+  doc
+    .querySelectorAll(
+      `.${SHOW_CLASS}, .${HIDE_CLASS}, .${TAGGED_CONTAINER_CLASS}, .${TAGGED_ITEM_CLASS}`
+    )
+    .forEach((el) => {
+      el.classList.remove(
+        SHOW_CLASS,
+        HIDE_CLASS,
+        TAGGED_CONTAINER_CLASS,
+        TAGGED_ITEM_CLASS
+      );
+    });
 }
 
 function injectFilterBar(): void {
@@ -600,8 +634,31 @@ function main() {
     }
   `);
 
+  // Clean up any leftover style/DOM from a previous plugin load before starting
+  cleanupInjectedDom();
+
   // Single delegated click handler — never lost to DOM re-renders
   attachDelegate();
+
+  logseq.beforeunload(async () => {
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    if (routeTimer) {
+      clearTimeout(routeTimer);
+      routeTimer = null;
+    }
+    if (initTimer) {
+      clearTimeout(initTimer);
+      initTimer = null;
+    }
+    if (clickHandler) {
+      getDoc().removeEventListener("click", clickHandler, true);
+      clickHandler = null;
+    }
+    cleanupInjectedDom();
+  });
 
   logseq.App.onRouteChanged(() => {
     if (routeTimer) clearTimeout(routeTimer);
